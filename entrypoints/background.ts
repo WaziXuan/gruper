@@ -229,6 +229,21 @@ export default defineBackground({
       }
     });
 
+    // Self-update for unpacked installs: an outside job rebuilds into this folder and
+    // writes version.json last. When its build ID differs from the one baked into
+    // this bundle, reload — but never in the middle of a grouping run.
+    const UPDATE_ALARM = "gruper-check-update";
+    void chrome.alarms.create(UPDATE_ALARM, { periodInMinutes: 1 });
+    chrome.alarms.onAlarm.addListener((alarm) => {
+      if (alarm.name !== UPDATE_ALARM || state?.phase === "running") return;
+      void fetch(chrome.runtime.getURL("/version.json"), { cache: "no-store" })
+        .then((res) => (res.ok ? res.json() : undefined))
+        .then((info: { buildId?: string } | undefined) => {
+          if (info?.buildId && info.buildId !== __BUILD_ID__) chrome.runtime.reload();
+        })
+        .catch(() => undefined); // no version.json (e.g. dev mode) — nothing to do
+    });
+
     chrome.commands.onCommand.addListener((command, tab) => {
       if (command === "group-tabs") startGrouping(tab?.windowId, "", true);
     });

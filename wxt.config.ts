@@ -1,16 +1,29 @@
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { defineConfig } from "wxt";
 import tailwindcss from "@tailwindcss/vite";
+
+// One ID per build. It is baked into the bundle and also written to version.json
+// (after everything else is built), so a running copy can tell a newer build has
+// been dropped into its folder and reload itself.
+const BUILD_ID = String(Date.now());
 
 export default defineConfig({
   outDir: "./dist",
   modules: ["@wxt-dev/module-vue"],
   imports: false,
+  hooks: {
+    "build:done": (wxt) => {
+      mkdirSync(wxt.config.outDir, { recursive: true });
+      writeFileSync(join(wxt.config.outDir, "version.json"), JSON.stringify({ buildId: BUILD_ID }));
+    },
+  },
   manifest: {
     name: "Gruper",
     version: "0.1.0",
     description:
       "Automatically group your tabs using a local AI model — no server required.",
-    permissions: ["tabs", "tabGroups", "storage", "notifications"],
+    permissions: ["tabs", "tabGroups", "storage", "notifications", "alarms"],
     host_permissions: [
       "https://huggingface.co/*",
       "https://*.huggingface.co/*",
@@ -44,6 +57,7 @@ export default defineConfig({
   },
   vite: () => ({
     plugins: [tailwindcss()],
+    define: { __BUILD_ID__: JSON.stringify(BUILD_ID) },
     build: {
       // WebLLM uses WASM — don't try to inline it
       assetsInlineLimit: 0,
