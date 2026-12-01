@@ -1,91 +1,140 @@
 <script setup lang="ts">
-import { ref, onMounted } from "vue";
-import { getCurrentTabs, applyGroups, toMessage, type TabGroup, type Provider } from "@/utils/config";
-import { useEngine } from "@/composables/useEngine";
+import { computed, onMounted, onUnmounted, ref } from "vue";
+import { getCurrentTabs, getProviderConfig, saveProviderConfig, toMessage, type ProviderConfig } from "@/utils/config";
+import { GROUPING_STATE_KEY, type GroupingMessage, type GroupingState } from "@/utils/grouping";
 import StatusDot from "@/components/StatusDot.vue";
 import ProgressBar from "@/components/ProgressBar.vue";
 import GroupItem from "@/components/GroupItem.vue";
 import ModelPicker from "@/components/ModelPicker.vue";
 
-const engine = useEngine();
-const { status, statusText, error, currentModel, modelBadge, progress } = engine;
-
+const windowId = ref<number>();
+const config = ref<ProviderConfig>();
 const tabCount = ref<number | null>(null);
-const working = ref(false);
-const groups = ref<TabGroup[]>([]);
+const requestPending = ref(false);
+const grouping = ref<GroupingState | null>(null);
+const actionError = ref("");
+const readyText = ref("");
 const showModelPicker = ref(false);
 const useAdditionalPrompt = ref(false);
 const additionalPrompt = ref("");
+let stateVersion = 0;
 
-async function doGroupTabs() {
-  const prompt = useAdditionalPrompt.value ? additionalPrompt.value : "";
-  engine.clearError();
-  groups.value = [];
-  working.value = true;
-  engine.setStatus("working", "Analyzing tabs...");
+const working = computed(() => requestPending.value || grouping.value?.phase === "running");
+const windowGrouping = computed(() => {
+  const current = grouping.value;
+  return current?.windowId == null || current.windowId === windowId.value ? current : null;
+});
+const groups = computed(() => windowGrouping.value?.phase === "done" ? windowGrouping.value.groups : []);
+const progress = computed(() => grouping.value?.phase === "running" ? grouping.value.progress : undefined);
+const modelError = computed(() => config.value?.provider === "openrouter" && !config.value.openrouterApiKey
+  ? "OpenRouter API key not set. Click Model to configure."
+  : "");
+const error = computed(() => actionError.value || modelError.value
+  || (windowGrouping.value?.phase === "failed" ? windowGrouping.value.text : ""));
+const status = computed(() => {
+  if (working.value) return "working";
+  if (error.value) return "error";
+  return config.value ? "ready" : "loading";
+});
+const statusText = computed(() => {
+  if (requestPending.value) return "Starting background grouping…";
+  if (grouping.value?.phase === "running") return grouping.value.text;
+  if (error.value) return "Something went wrong";
+  return readyText.value || windowGrouping.value?.text || (config.value ? "Ready to group" : "Initializing…");
+});
+const modelBadge = computed(() => config.value?.provider === "openrouter"
+  ? config.value.openrouterModel.split("/").pop()
+  : config.value?.model.split("-").slice(0, 3).join("-").toLowerCase());
 
-  try {
-    const tabs = await getCurrentTabs();
-    statusText.value = `Grouping ${tabs.length} tabs...`;
-    const result = await engine.groupTabs(tabs, prompt);
-    const applied = await applyGroups(result, tabs);
-    groups.value = applied;
-    tabCount.value = (await getCurrentTabs()).length;
+async function refreshTabCount() {
+  tabCount.value = (await getCurrentTabs(windowId.value)).length;
+}
+
+function onStorageChange(changes: { [key: string]: chrome.storage.StorageChange }, area: string) {
+  if (area !== "session" || !changes[GROUPING_STATE_KEY]) return;
+  stateVersion++;
+  grouping.value = (changes[GROUPING_STATE_KEY].newValue as GroupingState | null | undefined) ?? null;
+  if (grouping.value?.phase === "running") {
+    readyText.value = "";
+  } else if (windowGrouping.value?.phase === "done") {
     useAdditionalPrompt.value = false;
     additionalPrompt.value = "";
-    engine.setStatus("ready", `Done \u2014 ${applied.length} groups created`);
+    void refreshTabCount().catch((err) => { actionError.value = toMessage(err); });
+  }
+}
+
+async function doGroupTabs() {
+  if (working.value) return;
+  actionError.value = "";
+  readyText.value = "";
+  requestPending.value = true;
+  const version = stateVersion;
+  try {
+    const message: GroupingMessage = {
+      type: "gruper:start-grouping",
+      windowId: windowId.value,
+      additionalPrompt: useAdditionalPrompt.value ? additionalPrompt.value : "",
+    };
+    const started = await chrome.runtime.sendMessage(message) as GroupingState;
+    if (stateVersion === version) grouping.value = started;
   } catch (err) {
-    console.error("[Gruper]", err);
-    engine.setError(toMessage(err));
+    actionError.value = toMessage(err);
   } finally {
-    working.value = false;
+    requestPending.value = false;
   }
 }
 
 async function handleClearGroups() {
+  if (working.value) return;
+  actionError.value = "";
   try {
-    await engine.clearGroups();
-    groups.value = [];
-    tabCount.value = (await getCurrentTabs()).length;
-    engine.setStatus("ready", "Groups cleared");
+    const tabGroups = await chrome.tabGroups.query({ windowId: windowId.value ?? chrome.windows.WINDOW_ID_CURRENT });
+    for (const group of tabGroups) {
+      const tabs = await chrome.tabs.query({ groupId: group.id });
+      const ids = tabs.flatMap((tab) => tab.id == null ? [] : [tab.id]);
+      if (ids.length > 0) await chrome.tabs.ungroup(ids as [number, ...number[]]);
+    }
+    const message: GroupingMessage = { type: "gruper:dismiss-grouping-result", windowId: windowId.value };
+    await chrome.runtime.sendMessage(message);
+    await refreshTabCount();
+    readyText.value = "Groups cleared";
   } catch (err) {
-    engine.setError(toMessage(err));
+    actionError.value = toMessage(err);
   }
 }
 
-async function onApplyConfig(config: {
-  provider: Provider;
-  model?: string;
-  openrouterApiKey?: string;
-  openrouterModel?: string;
-  blacklist?: string[];
-}) {
+async function onApplyConfig(next: Partial<ProviderConfig>) {
   showModelPicker.value = false;
+  actionError.value = "";
   try {
-    await engine.applyConfig(config);
+    await saveProviderConfig(next);
+    config.value = await getProviderConfig();
+    await refreshTabCount();
   } catch (err) {
-    engine.setError(toMessage(err));
+    actionError.value = toMessage(err);
   }
 }
 
 onMounted(async () => {
-  const initialTabs = await getCurrentTabs();
-  tabCount.value = initialTabs.length;
-
+  chrome.storage.onChanged.addListener(onStorageChange);
+  const version = stateVersion;
   try {
-    await engine.init();
+    const message: GroupingMessage = { type: "gruper:get-grouping-state" };
+    const [currentWindow, settings, previous] = await Promise.all([
+      chrome.windows.getCurrent(),
+      getProviderConfig(),
+      chrome.runtime.sendMessage(message) as Promise<GroupingState | null>,
+    ]);
+    windowId.value = currentWindow.id;
+    config.value = settings;
+    if (stateVersion === version) grouping.value = previous;
+    await refreshTabCount();
   } catch (err) {
-    if (toMessage(err).includes("unload")) {
-      try {
-        await engine.init();
-      } catch (e) {
-        engine.setError(toMessage(e));
-      }
-    } else {
-      engine.setError(toMessage(err));
-    }
+    actionError.value = toMessage(err);
   }
 });
+
+onUnmounted(() => chrome.storage.onChanged.removeListener(onStorageChange));
 </script>
 
 <template>
@@ -108,7 +157,7 @@ onMounted(async () => {
     </div>
 
     <!-- Progress -->
-    <ProgressBar v-if="progress.visible" :pct="progress.pct" :label="progress.label" />
+    <ProgressBar v-if="progress" :pct="progress.pct" :label="progress.label" />
 
     <!-- Tab count -->
     <div v-if="tabCount != null" class="px-4 py-2.5 text-text-secondary text-xs border-b border-divider">
@@ -131,7 +180,7 @@ onMounted(async () => {
         placeholder="e.g. Put Moodle and course pages in a Coursework group"
         class="w-full resize-y rounded-md border border-divider bg-surface px-2.5 py-2 text-xs text-text placeholder:text-muted focus:border-accent focus:outline-none"
       ></textarea>
-      <button :disabled="status !== 'ready' || working" class="btn-primary" @click="doGroupTabs">
+      <button :disabled="!config || !!modelError || working" class="btn-primary" @click="doGroupTabs">
         {{ working ? "Working..." : "Group Tabs" }}
       </button>
     </div>
@@ -154,8 +203,8 @@ onMounted(async () => {
 
     <!-- Footer -->
     <footer class="px-4 py-2 pb-3 border-t border-divider flex items-center justify-between">
-      <button class="footer-link" @click="handleClearGroups">Clear groups</button>
-      <button class="footer-link" @click="showModelPicker = true">Model</button>
+      <button :disabled="working" class="footer-link" @click="handleClearGroups">Clear groups</button>
+      <button :disabled="working" class="footer-link" @click="showModelPicker = true">Model</button>
     </footer>
   </div>
 
@@ -176,5 +225,6 @@ onMounted(async () => {
 
 .footer-link {
   @apply text-[11px] text-muted cursor-pointer transition-colors hover:text-text-secondary bg-transparent border-none p-0;
+  @apply disabled:opacity-35 disabled:cursor-not-allowed;
 }
 </style>

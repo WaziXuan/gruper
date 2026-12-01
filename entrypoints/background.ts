@@ -1,172 +1,185 @@
 import { defineBackground } from "wxt/utils/define-background";
+import { MLCEngine } from "@mlc-ai/web-llm";
 import {
-  MLCEngine,
-  ExtensionServiceWorkerMLCEngineHandler,
-} from "@mlc-ai/web-llm";
-import {
-  buildGroupingRequest,
-  remapTabIds,
-  getCurrentTabs,
   applyGroups,
+  buildGroupingRequest,
   extractJson,
+  getCurrentTabs,
   getProviderConfig,
+  remapTabIds,
   toMessage,
 } from "@/utils/config";
+import { GROUPING_STATE_KEY, type GroupingMessage, type GroupingState } from "@/utils/grouping";
 import { chatCompletion } from "@/utils/openrouter";
 
 export default defineBackground({
   type: "module",
 
   main() {
-    let handler: ExtensionServiceWorkerMLCEngineHandler | undefined;
+    let engine: MLCEngine | undefined;
+    let loadedModel: string | undefined;
+    let state: GroupingState | null | undefined;
+    let pendingWrite = Promise.resolve();
+    let badgeTimeout: ReturnType<typeof setTimeout> | undefined;
 
-    chrome.runtime.onConnect.addListener((port) => {
-      if (handler === undefined) {
-        handler = new ExtensionServiceWorkerMLCEngineHandler(port);
-      } else {
-        handler.setPort(port);
+    function publish(next: GroupingState | null) {
+      state = next;
+      pendingWrite = pendingWrite
+        .then(() => chrome.storage.session.set({ [GROUPING_STATE_KEY]: next }))
+        .catch((err) => console.error("[Gruper] Could not save grouping status:", err));
+    }
+
+    async function getState(): Promise<GroupingState | null> {
+      if (state !== undefined) return state;
+      const stored = await chrome.storage.session.get(GROUPING_STATE_KEY);
+      if (state !== undefined) return state;
+      const previous = stored[GROUPING_STATE_KEY] as GroupingState | null | undefined;
+      if (previous?.phase === "running") {
+        const interrupted: GroupingState = {
+          phase: "failed",
+          text: "Chrome stopped the background task. Run grouping again.",
+          windowId: previous.windowId,
+        };
+        publish(interrupted);
+        return interrupted;
       }
-      port.onMessage.addListener(handler.onmessage.bind(handler));
-    });
-
-    // ─────────────────────────────────────────────────────────────
-    // Model loading
-    // ─────────────────────────────────────────────────────────────
-
-    function getEngine(): MLCEngine | undefined {
-      return handler?.engine;
+      state = previous ?? null;
+      return state;
     }
-
-    function isModelLoaded(): boolean {
-      return !!(handler?.modelId && handler.modelId.length > 0);
-    }
-
-    async function ensureModelLoaded(): Promise<void> {
-      if (isModelLoaded()) return;
-
-      if (!handler) {
-        throw new Error("Model not loaded — open the extension popup to download the model first.");
-      }
-
-      const config = await getProviderConfig();
-      console.log("[Gruper] Loading model from shortcut:", config.model);
-      setBadge("…", "#6366f1");
-      await handler.engine.reload(config.model);
-      handler.modelId = [config.model];
-      console.log("[Gruper] Model loaded");
-    }
-
-    // ─────────────────────────────────────────────────────────────
-    // Badge helpers
-    // ─────────────────────────────────────────────────────────────
 
     function setBadge(text: string, color: string) {
-      chrome.action.setBadgeText({ text });
-      chrome.action.setBadgeBackgroundColor({ color });
+      void chrome.action.setBadgeText({ text }).catch(console.error);
+      void chrome.action.setBadgeBackgroundColor({ color }).catch(console.error);
     }
 
-    function clearBadge() {
-      chrome.action.setBadgeText({ text: "" });
-    }
-
-    let spinnerInterval: ReturnType<typeof setInterval> | null = null;
-    const spinnerFrames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-
-    function startSpinner() {
-      let i = 0;
-      setBadge(spinnerFrames[0] ?? "", "#6366f1");
-      spinnerInterval = setInterval(() => {
-        i = (i + 1) % spinnerFrames.length;
-        setBadge(spinnerFrames[i] ?? "", "#6366f1");
-      }, 120);
-    }
-
-    function stopSpinner() {
-      if (spinnerInterval) {
-        clearInterval(spinnerInterval);
-        spinnerInterval = null;
-      }
-    }
-
-    // ─────────────────────────────────────────────────────────────
-    // Keyboard shortcut handler (Alt+Shift+G)
-    // ─────────────────────────────────────────────────────────────
-
-    chrome.commands.onCommand.addListener(async (command) => {
-      if (command !== "group-tabs") return;
-
-      startSpinner();
+    async function groupTabs(windowId: number | undefined, additionalPrompt: string, fromShortcut: boolean) {
+      clearTimeout(badgeTimeout);
+      setBadge("…", "#6366f1");
+      // Calling an extension API during a pending run resets the worker's idle timer.
+      const keepAlive = setInterval(() => {
+        void chrome.runtime.getPlatformInfo().catch(console.error);
+      }, 20_000);
 
       try {
-        const config = await getProviderConfig();
-        const tabs = await getCurrentTabs();
-        console.log("[Gruper] Shortcut: found", tabs.length, "ungrouped tabs");
+        const tabs = await getCurrentTabs(windowId);
+        windowId ??= tabs[0]?.windowId;
         if (tabs.length === 0) {
-          stopSpinner();
-          clearBadge();
+          publish({ phase: "done", windowId, text: "No ungrouped tabs", groups: [] });
           return;
         }
 
-        const { messages, idMap } = buildGroupingRequest(tabs);
-
+        const config = await getProviderConfig();
+        const { messages, idMap } = buildGroupingRequest(tabs, additionalPrompt);
+        const groupingText = `Grouping ${tabs.length} tabs…`;
         let raw: string;
 
         if (config.provider === "openrouter") {
-          if (!config.openrouterApiKey) throw new Error("OpenRouter API key not set. Open the popup to configure.");
+          if (!config.openrouterApiKey) throw new Error("OpenRouter API key not set. Click Model to configure.");
+          publish({ phase: "running", windowId, text: groupingText });
           raw = await chatCompletion(config.openrouterApiKey, config.openrouterModel, messages, {
             temperature: 0.3,
           });
         } else {
-          await ensureModelLoaded();
-          const engine = getEngine();
-          if (!engine) throw new Error("Engine unavailable after model load");
-          const reply = await engine.chat.completions.create({
-            messages,
-            temperature: 0.3,
-            max_tokens: 1024,
-          });
-          raw = reply.choices[0]?.message.content ?? "";
+          const localEngine = engine ??= new MLCEngine();
+          const generate = async () => {
+            if (loadedModel !== config.model) {
+              publish({ phase: "running", windowId, text: "Loading local model…" });
+              let lastPct = -1;
+              localEngine.setInitProgressCallback(({ progress, text }) => {
+                const pct = Math.round(progress * 100);
+                if (pct === lastPct) return;
+                lastPct = pct;
+                publish({ phase: "running", windowId, text: "Loading local model…", progress: { pct, label: text } });
+              });
+              loadedModel = undefined;
+              try {
+                await localEngine.reload(config.model);
+                loadedModel = config.model;
+              } finally {
+                localEngine.setInitProgressCallback(undefined);
+              }
+            }
+            publish({ phase: "running", windowId, text: groupingText });
+            const reply = await localEngine.chat.completions.create({
+              messages,
+              temperature: 0.3,
+              max_tokens: 1024,
+            });
+            return reply.choices[0]?.message.content ?? "";
+          };
+          try {
+            raw = await generate();
+          } catch (err) {
+            const message = toMessage(err);
+            if (!loadedModel || (!message.includes("Model not loaded") && !message.includes("BindingError"))) throw err;
+            loadedModel = undefined;
+            raw = await generate();
+          }
         }
 
-        console.log("[Gruper] Model response:", raw);
-
-        const parsed = extractJson(raw);
-        const remapped = remapTabIds(parsed.groups, idMap);
-        const applied = await applyGroups(remapped, tabs);
-
-        stopSpinner();
-        console.log("[Gruper] Applied", applied.length, "of", parsed.groups.length, "groups");
-
-        if (applied.length > 0) {
-          setBadge("✓", "#22c55e");
-          chrome.notifications.create({
+        const originalUrls = new Map(tabs.map((tab) => [tab.id, tab.url]));
+        const currentTabs = (await getCurrentTabs(windowId)).filter((tab) =>
+          originalUrls.has(tab.id) && originalUrls.get(tab.id) === tab.url
+        );
+        const groups = await applyGroups(remapTabIds(extractJson(raw).groups, idMap), currentTabs);
+        const text = groups.length > 0
+          ? `Done — ${groups.length} group${groups.length === 1 ? "" : "s"} created`
+          : "No groups were created";
+        publish({ phase: "done", windowId, text, groups });
+        setBadge(groups.length > 0 ? "✓" : "!", groups.length > 0 ? "#22c55e" : "#f59e0b");
+        if (fromShortcut) {
+          void chrome.notifications.create({
             type: "basic",
             iconUrl: chrome.runtime.getURL("/icons/icon128.png"),
             title: "Gruper",
-            message: `Grouped ${tabs.length} tabs into ${applied.length} groups.`,
-          });
-        } else {
-          setBadge("!", "#f59e0b");
-          chrome.notifications.create({
-            type: "basic",
-            iconUrl: chrome.runtime.getURL("/icons/icon128.png"),
-            title: "Gruper",
-            message: "Model returned groups but no tab IDs matched. See service worker console.",
-          });
+            message: text,
+          }).catch(console.error);
         }
       } catch (err) {
-        console.error("[Gruper] Shortcut grouping failed:", err);
-        stopSpinner();
+        console.error("[Gruper] Background grouping failed:", err);
+        const text = toMessage(err);
+        publish({ phase: "failed", windowId, text });
         setBadge("!", "#ef4444");
-        chrome.notifications.create({
-          type: "basic",
-          iconUrl: chrome.runtime.getURL("/icons/icon128.png"),
-          title: "Gruper",
-          message: toMessage(err),
-        });
+        if (fromShortcut) {
+          void chrome.notifications.create({
+            type: "basic",
+            iconUrl: chrome.runtime.getURL("/icons/icon128.png"),
+            title: "Gruper",
+            message: text,
+          }).catch(console.error);
+        }
+      } finally {
+        clearInterval(keepAlive);
+        badgeTimeout = setTimeout(() => {
+          void chrome.action.setBadgeText({ text: "" }).catch(console.error);
+        }, 3_000);
       }
+    }
 
-      setTimeout(clearBadge, 3000);
+    function startGrouping(windowId?: number, additionalPrompt = "", fromShortcut = false) {
+      if (state?.phase !== "running") {
+        publish({ phase: "running", windowId, text: "Finding ungrouped tabs…" });
+        void groupTabs(windowId, additionalPrompt, fromShortcut);
+      }
+      return state;
+    }
+
+    chrome.runtime.onMessage.addListener((message: GroupingMessage, _sender, sendResponse) => {
+      if (message?.type === "gruper:start-grouping") {
+        sendResponse(startGrouping(message.windowId, message.additionalPrompt));
+      } else if (message?.type === "gruper:get-grouping-state") {
+        void getState().then(sendResponse, () => sendResponse(null));
+        return true;
+      } else if (message?.type === "gruper:dismiss-grouping-result") {
+        if (state && state.phase !== "running" && (state.windowId == null || state.windowId === message.windowId)) {
+          publish(null);
+        }
+        sendResponse(null);
+      }
+    });
+
+    chrome.commands.onCommand.addListener((command, tab) => {
+      if (command === "group-tabs") startGrouping(tab?.windowId, "", true);
     });
   },
 });

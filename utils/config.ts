@@ -147,17 +147,18 @@ export function remapTabIds(groups: TabGroup[], idMap: Map<number, number>): Tab
   }));
 }
 
-export async function getCurrentTabs(): Promise<chrome.tabs.Tab[]> {
+export async function getCurrentTabs(windowId?: number): Promise<chrome.tabs.Tab[]> {
   // Find the last focused normal window — "currentWindow" from a service worker
   // context may resolve to a DevTools or popup window which can't have tab groups.
-  const lastFocused = await chrome.windows.getLastFocused().catch(() => undefined);
-  let windowId = lastFocused?.id;
-
-  // If the focused window isn't a normal window, find one that is
-  if (!lastFocused || lastFocused.type !== "normal" || windowId == null) {
-    const allWindows = await chrome.windows.getAll({ windowTypes: ["normal"] });
-    if (allWindows.length === 0) return [];
-    windowId = allWindows[0]?.id;
+  if (windowId == null) {
+    const lastFocused = await chrome.windows.getLastFocused().catch(() => undefined);
+    if (lastFocused?.type === "normal") {
+      windowId = lastFocused.id;
+    }
+    if (windowId == null) {
+      const allWindows = await chrome.windows.getAll({ windowTypes: ["normal"] });
+      windowId = allWindows[0]?.id;
+    }
     if (windowId == null) return [];
   }
 

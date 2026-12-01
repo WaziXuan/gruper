@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import type { Status } from "@/composables/useEngine";
+type Status = "loading" | "ready" | "error" | "working";
 
 defineProps<{ state: Status }>();
 
