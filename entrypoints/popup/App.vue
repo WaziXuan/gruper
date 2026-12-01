@@ -14,8 +14,11 @@ const tabCount = ref<number | null>(null);
 const working = ref(false);
 const groups = ref<TabGroup[]>([]);
 const showModelPicker = ref(false);
+const useAdditionalPrompt = ref(false);
+const additionalPrompt = ref("");
 
 async function doGroupTabs() {
+  const prompt = useAdditionalPrompt.value ? additionalPrompt.value : "";
   engine.clearError();
   groups.value = [];
   working.value = true;
@@ -24,10 +27,12 @@ async function doGroupTabs() {
   try {
     const tabs = await getCurrentTabs();
     statusText.value = `Grouping ${tabs.length} tabs...`;
-    const result = await engine.groupTabs(tabs);
+    const result = await engine.groupTabs(tabs, prompt);
     const applied = await applyGroups(result, tabs);
     groups.value = applied;
     tabCount.value = (await getCurrentTabs()).length;
+    useAdditionalPrompt.value = false;
+    additionalPrompt.value = "";
     engine.setStatus("ready", `Done \u2014 ${applied.length} groups created`);
   } catch (err) {
     console.error("[Gruper]", err);
@@ -112,7 +117,20 @@ onMounted(async () => {
     </div>
 
     <!-- Action -->
-    <div class="px-4 py-3.5">
+    <div class="flex flex-col gap-2.5 px-4 py-3.5">
+      <label class="flex items-center gap-2 text-xs text-text-secondary">
+        <input v-model="useAdditionalPrompt" type="checkbox" :disabled="working" class="accent-accent" />
+        Add instructions for this run
+      </label>
+      <textarea
+        v-if="useAdditionalPrompt"
+        v-model="additionalPrompt"
+        :disabled="working"
+        rows="3"
+        aria-label="Additional grouping instructions"
+        placeholder="e.g. Put Moodle and course pages in a Coursework group"
+        class="w-full resize-y rounded-md border border-divider bg-surface px-2.5 py-2 text-xs text-text placeholder:text-muted focus:border-accent focus:outline-none"
+      ></textarea>
       <button :disabled="status !== 'ready' || working" class="btn-primary" @click="doGroupTabs">
         {{ working ? "Working..." : "Group Tabs" }}
       </button>

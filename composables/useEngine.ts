@@ -4,8 +4,7 @@ import {
   type ExtensionServiceWorkerMLCEngine,
 } from "@mlc-ai/web-llm";
 import {
-  SYSTEM_PROMPT,
-  buildTabPrompt,
+  buildGroupingRequest,
   remapTabIds,
   extractJson,
   getProviderConfig,
@@ -97,12 +96,8 @@ export function useEngine() {
     await init();
   }
 
-  async function groupTabs(tabs: chrome.tabs.Tab[], retried = false): Promise<TabGroup[]> {
-    const { prompt: tabList, idMap } = buildTabPrompt(tabs);
-    const messages: { role: "system" | "user"; content: string }[] = [
-      { role: "system", content: SYSTEM_PROMPT },
-      { role: "user", content: `Here are my open tabs:\n${tabList}\n\nGroup them:` },
-    ];
+  async function groupTabs(tabs: chrome.tabs.Tab[], additionalPrompt = "", retried = false): Promise<TabGroup[]> {
+    const { messages, idMap } = buildGroupingRequest(tabs, additionalPrompt);
 
     let raw: string;
 
@@ -127,7 +122,7 @@ export function useEngine() {
           console.warn("[Gruper] Engine lost, reloading...");
           setStatus("loading", "Reconnecting to model...");
           await init();
-          return groupTabs(tabs, true);
+          return groupTabs(tabs, additionalPrompt, true);
         }
         throw err;
       }

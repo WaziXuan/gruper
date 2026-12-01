@@ -4,8 +4,7 @@ import {
   ExtensionServiceWorkerMLCEngineHandler,
 } from "@mlc-ai/web-llm";
 import {
-  SYSTEM_PROMPT,
-  buildTabPrompt,
+  buildGroupingRequest,
   remapTabIds,
   getCurrentTabs,
   applyGroups,
@@ -108,11 +107,7 @@ export default defineBackground({
           return;
         }
 
-        const { prompt: tabList, idMap } = buildTabPrompt(tabs);
-        const messages: { role: "system" | "user"; content: string }[] = [
-          { role: "system", content: SYSTEM_PROMPT },
-          { role: "user", content: `Here are my open tabs:\n${tabList}\n\nGroup them:` },
-        ];
+        const { messages, idMap } = buildGroupingRequest(tabs);
 
         let raw: string;
 

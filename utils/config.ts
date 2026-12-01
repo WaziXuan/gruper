@@ -1,3 +1,5 @@
+import SYSTEM_PROMPT from "@/assets/system-prompt.txt?raw";
+
 // utils/config.ts
 //
 // Shared constants used by both popup and service worker.
@@ -54,8 +56,6 @@ export const POPULAR_OPENROUTER_MODELS = [
   "qwen/qwen3.8-flash",
   "google/gemma-4-31b-it:free",
 ];
-
-export { default as SYSTEM_PROMPT } from "@/assets/system-prompt.txt?raw";
 
 export async function getProviderConfig(): Promise<ProviderConfig> {
   const stored = await chrome.storage.local.get([
@@ -114,6 +114,27 @@ export function buildTabPrompt(tabs: chrome.tabs.Tab[]): { prompt: string; idMap
     lines.push(`id:${shortId} title:"${sanitize(t.title)}" url:"${sanitize(t.url)}"`);
   }
   return { prompt: lines.join("\n"), idMap };
+}
+
+export function buildGroupingRequest(tabs: chrome.tabs.Tab[], additionalPrompt = "") {
+  const { prompt: tabList, idMap } = buildTabPrompt(tabs);
+  const instructions = additionalPrompt.trim();
+  const tabRequest = `Here are my open tabs:\n${tabList}\n\nGroup them:`;
+  const messages: { role: "system" | "user"; content: string }[] = [
+    {
+      role: "system",
+      content: instructions
+        ? `${SYSTEM_PROMPT}\n\nIf the user provides additional grouping instructions for this run, follow them over the default grouping, naming, and color preferences. Keep the JSON format and assign every supplied tab ID exactly once.`
+        : SYSTEM_PROMPT,
+    },
+    {
+      role: "user",
+      content: instructions
+        ? `Additional grouping instructions for this run:\n${instructions}\n\n${tabRequest}`
+        : tabRequest,
+    },
+  ];
+  return { messages, idMap };
 }
 
 /**
