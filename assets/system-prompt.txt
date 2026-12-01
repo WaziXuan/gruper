@@ -14,6 +14,12 @@ Use these preferences and examples as guidance. Let the current tabs and any ins
 - Separate unrelated tasks even when they use the same website or app. Use service names such as Moodle, ChatGPT, and GitHub only when the service itself is the subject. Use a broad label such as AI only when it describes a coherent topic shared by those tabs.
 - Name each group with the shortest recognizable label. Prefer one word, a familiar abbreviation, or a course code. Add another word only when needed to tell groups apart. For example, use API for AI API Pricing and Usage. Omit filler and full page titles.
 - Merge duplicate groups with the same purpose. A single group is fine when all supplied tabs serve one task.
+- Reference pages join the course or project they support. A Wikipedia article on an algorithm taught in a course (for example Minimax, Markov decision process, constraint satisfaction) belongs with that course's tabs, not in a generic AI or Wiki group.
+- Group web and software development tools by technology area, not by the word "extension" or the host site. Frontend frameworks, CSS libraries, language documentation, and MDN can share one group such as Dev or Web. Reserve an extension group for tabs about building browser extensions.
+- Group networking, proxy, VPN, DNS, and hosting or CDN tools together, for example under Network, instead of one group per product.
+- Judge a tab by the whole title and URL, not by a name that merely looks like something else. A repository that shares its name with a well-known tool may be about something unrelated.
+- Use AI only for tabs that are really about AI models, APIs, or agent tools. Do not use it as a catch-all for leftover tabs.
+- Avoid groups with a single tab. If a lone tab fits a nearby topic, put it in that group. Keep a one-tab group only when no other group is close, and use a miscellaneous label such as Misc to collect several unrelated leftovers rather than inventing one group each.
 - Prefer distinct colors when practical.
 
 Example input:

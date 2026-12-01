@@ -11,6 +11,7 @@ import {
 } from "@/utils/config";
 import { GROUPING_STATE_KEY, type GroupingMessage, type GroupingState } from "@/utils/grouping";
 import { chatCompletion } from "@/utils/openrouter";
+import { appendDebugEntry, isDebugMode, type DebugEntry } from "@/utils/debugLog";
 
 export default defineBackground({
   type: "module",
@@ -60,6 +61,21 @@ export default defineBackground({
         void chrome.runtime.getPlatformInfo().catch(console.error);
       }, 20_000);
 
+      const runStartedMs = Date.now();
+      const debug: DebugEntry | undefined = (await isDebugMode())
+        ? {
+            id: `${runStartedMs}`,
+            timestamp: new Date(runStartedMs).toISOString(),
+            durationMs: 0,
+            provider: "",
+            model: "",
+            tabCount: 0,
+            additionalPrompt,
+            messages: [],
+            attempts: [],
+          }
+        : undefined;
+
       try {
         const tabs = await getCurrentTabs(windowId);
         windowId ??= tabs[0]?.windowId;
@@ -73,11 +89,19 @@ export default defineBackground({
         const groupingText = `Grouping ${tabs.length} tabs…`;
         let raw: string;
 
+        if (debug) {
+          debug.provider = config.provider;
+          debug.model = config.provider === "openrouter" ? config.openrouterModel : config.model;
+          debug.tabCount = tabs.length;
+          debug.messages = messages;
+        }
+
         if (config.provider === "openrouter") {
           if (!config.openrouterApiKey) throw new Error("OpenRouter API key not set. Click Model to configure.");
           publish({ phase: "running", windowId, text: groupingText });
           raw = await chatCompletion(config.openrouterApiKey, config.openrouterModel, messages, {
             temperature: 0.3,
+            onAttempt: debug ? (attempt) => debug.attempts.push(attempt) : undefined,
           });
         } else {
           const localEngine = engine ??= new MLCEngine();
@@ -100,12 +124,22 @@ export default defineBackground({
               }
             }
             publish({ phase: "running", windowId, text: groupingText });
+            const attemptStartedMs = Date.now();
             const reply = await localEngine.chat.completions.create({
               messages,
               temperature: 0.3,
               max_tokens: 1024,
             });
-            return reply.choices[0]?.message.content ?? "";
+            const content = reply.choices[0]?.message.content ?? "";
+            debug?.attempts.push({
+              startedAt: new Date(attemptStartedMs).toISOString(),
+              durationMs: Date.now() - attemptStartedMs,
+              finishReason: reply.choices[0]?.finish_reason ?? undefined,
+              content,
+              reasoning: "",
+              usage: reply.usage,
+            });
+            return content;
           };
           try {
             raw = await generate();
@@ -122,6 +156,18 @@ export default defineBackground({
           originalUrls.has(tab.id) && originalUrls.get(tab.id) === tab.url
         );
         const groups = await applyGroups(remapTabIds(extractJson(raw).groups, idMap), currentTabs);
+        if (debug) {
+          const tabsById = new Map(tabs.map((tab) => [tab.id, tab]));
+          debug.groups = groups.map((g) => ({
+            name: g.name,
+            color: g.color,
+            tabs: g.tabIds.map((id) => ({
+              id,
+              title: tabsById.get(id)?.title ?? "",
+              url: tabsById.get(id)?.url ?? "",
+            })),
+          }));
+        }
         const text = groups.length > 0
           ? `Done — ${groups.length} group${groups.length === 1 ? "" : "s"} created`
           : "No groups were created";
@@ -138,6 +184,7 @@ export default defineBackground({
       } catch (err) {
         console.error("[Gruper] Background grouping failed:", err);
         const text = toMessage(err);
+        if (debug) debug.error = text;
         publish({ phase: "failed", windowId, text });
         setBadge("!", "#ef4444");
         if (fromShortcut) {
@@ -149,6 +196,10 @@ export default defineBackground({
           }).catch(console.error);
         }
       } finally {
+        if (debug) {
+          debug.durationMs = Date.now() - runStartedMs;
+          await appendDebugEntry(debug).catch((err) => console.error("[Gruper] Could not save debug log:", err));
+        }
         clearInterval(keepAlive);
         badgeTimeout = setTimeout(() => {
           void chrome.action.setBadgeText({ text: "" }).catch(console.error);

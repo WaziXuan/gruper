@@ -4,12 +4,13 @@ import {
   AVAILABLE_MODELS,
   POPULAR_OPENROUTER_MODELS,
   getProviderConfig,
+  saveProviderConfig,
   type Provider,
   type ModelOption,
 } from "@/utils/config";
 
 const emit = defineEmits<{
-  apply: [config: { provider: Provider; model?: string; openrouterApiKey?: string; openrouterModel?: string; blacklist?: string[] }];
+  apply: [config: { provider: Provider; model?: string; openrouterApiKey?: string; openrouterModel?: string; customModels?: string[]; blacklist?: string[] }];
   close: [];
 }>();
 
@@ -17,7 +18,8 @@ const provider = ref<Provider>("local");
 const localModel = ref("");
 const apiKey = ref("");
 const openrouterModel = ref("");
-const customModel = ref("");
+const customModels = ref<string[]>([]);
+const newModel = ref("");
 const showApiKey = ref(false);
 const blacklist = ref("");
 
@@ -28,24 +30,42 @@ onMounted(async () => {
   apiKey.value = config.openrouterApiKey;
   openrouterModel.value = config.openrouterModel;
   blacklist.value = config.blacklist.join("\n");
-  // If the saved model isn't in the popular list, put it in customModel
-  if (config.openrouterModel && !POPULAR_OPENROUTER_MODELS.includes(config.openrouterModel)) {
-    customModel.value = config.openrouterModel;
+  customModels.value = [...config.customModels];
+  // Keep a previously typed-in model: if the saved model is neither popular nor
+  // already saved, add it to the saved list.
+  const current = config.openrouterModel;
+  if (current && !POPULAR_OPENROUTER_MODELS.includes(current) && !customModels.value.includes(current)) {
+    customModels.value.push(current);
   }
 });
 
 function selectOpenRouterModel(model: string) {
   openrouterModel.value = model;
-  customModel.value = "";
 }
 
-function onCustomModelInput() {
-  if (customModel.value.trim()) {
-    openrouterModel.value = customModel.value.trim();
+function addCustomModel() {
+  const id = newModel.value.trim();
+  if (!id) return;
+  if (!POPULAR_OPENROUTER_MODELS.includes(id) && !customModels.value.includes(id)) {
+    customModels.value.push(id);
   }
+  openrouterModel.value = id;
+  newModel.value = "";
+  // Persist right away so the list survives closing the popup without pressing Save.
+  void saveProviderConfig({ customModels: [...customModels.value] });
+}
+
+function removeCustomModel(id: string) {
+  customModels.value = customModels.value.filter((m) => m !== id);
+  if (openrouterModel.value === id) {
+    openrouterModel.value = customModels.value[0] ?? POPULAR_OPENROUTER_MODELS[0];
+  }
+  void saveProviderConfig({ customModels: [...customModels.value] });
 }
 
 function save() {
+  // Don't lose a model ID that was typed but not added yet.
+  if (newModel.value.trim()) addCustomModel();
   const blacklistEntries = blacklist.value
     .split("\n")
     .map((s) => s.trim())
@@ -56,12 +76,14 @@ function save() {
       provider: "openrouter",
       openrouterApiKey: apiKey.value,
       openrouterModel: openrouterModel.value,
+      customModels: customModels.value,
       blacklist: blacklistEntries,
     });
   } else {
     emit("apply", {
       provider: "local",
       model: localModel.value,
+      customModels: customModels.value,
       blacklist: blacklistEntries,
     });
   }
@@ -141,7 +163,7 @@ function save() {
             v-for="model in POPULAR_OPENROUTER_MODELS"
             :key="model"
             class="w-full text-left px-3 py-2 rounded-md text-xs border transition-colors cursor-pointer"
-            :class="model === openrouterModel && !customModel
+            :class="model === openrouterModel
               ? 'bg-accent/15 border-accent/30 text-accent'
               : 'bg-bg border-divider text-text-secondary hover:bg-surface-hover hover:text-text'"
             @click="selectOpenRouterModel(model)"
@@ -150,13 +172,51 @@ function save() {
           </button>
         </div>
 
-        <!-- Custom model input -->
-        <input
-          v-model="customModel"
-          placeholder="or type any model id..."
-          class="w-full px-3 py-2 bg-bg border border-divider rounded-md text-xs text-text placeholder-muted/50 focus:outline-none focus:border-accent/50"
-          @input="onCustomModelInput"
-        />
+        <!-- Saved custom models -->
+        <div v-if="customModels.length" class="mb-2">
+          <span class="text-[10px] text-muted font-medium uppercase tracking-wider">My models</span>
+        </div>
+        <div v-if="customModels.length" class="flex flex-col gap-1.5 mb-2">
+          <div
+            v-for="model in customModels"
+            :key="model"
+            class="flex items-stretch rounded-md border transition-colors"
+            :class="model === openrouterModel
+              ? 'bg-accent/15 border-accent/30 text-accent'
+              : 'bg-bg border-divider text-text-secondary hover:bg-surface-hover hover:text-text'"
+          >
+            <button
+              class="flex-1 text-left px-3 py-2 text-xs cursor-pointer bg-transparent border-none text-inherit break-all"
+              @click="selectOpenRouterModel(model)"
+            >
+              {{ model }}
+            </button>
+            <button
+              class="px-3 text-xs text-muted hover:text-danger cursor-pointer bg-transparent border-none"
+              :aria-label="`Remove ${model}`"
+              @click="removeCustomModel(model)"
+            >
+              &#x2715;
+            </button>
+          </div>
+        </div>
+
+        <!-- Add a custom model -->
+        <div class="flex gap-1.5">
+          <input
+            v-model="newModel"
+            placeholder="add a model id, e.g. vendor/name:free"
+            class="flex-1 min-w-0 px-3 py-2 bg-bg border border-divider rounded-md text-xs text-text placeholder-muted/50 focus:outline-none focus:border-accent/50"
+            @keydown.enter="addCustomModel"
+          />
+          <button
+            :disabled="!newModel.trim()"
+            class="px-3 text-xs rounded-md bg-accent text-white border-none cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed"
+            @click="addCustomModel"
+          >
+            Add
+          </button>
+        </div>
       </template>
 
       <!-- Blacklist -->

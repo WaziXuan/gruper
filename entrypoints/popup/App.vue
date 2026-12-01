@@ -1,11 +1,20 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from "vue";
-import { getCurrentTabs, getProviderConfig, saveProviderConfig, toMessage, type ProviderConfig } from "@/utils/config";
+import {
+  forgetOwnGroups,
+  getCurrentTabs,
+  getOwnGroupIds,
+  getProviderConfig,
+  saveProviderConfig,
+  toMessage,
+  type ProviderConfig,
+} from "@/utils/config";
 import { GROUPING_STATE_KEY, type GroupingMessage, type GroupingState } from "@/utils/grouping";
 import StatusDot from "@/components/StatusDot.vue";
 import ProgressBar from "@/components/ProgressBar.vue";
 import GroupItem from "@/components/GroupItem.vue";
 import ModelPicker from "@/components/ModelPicker.vue";
+import DebugLog from "@/components/DebugLog.vue";
 
 const windowId = ref<number>();
 const config = ref<ProviderConfig>();
@@ -15,6 +24,7 @@ const grouping = ref<GroupingState | null>(null);
 const actionError = ref("");
 const readyText = ref("");
 const showModelPicker = ref(false);
+const showDebug = ref(false);
 const useAdditionalPrompt = ref(false);
 const additionalPrompt = ref("");
 let stateVersion = 0;
@@ -84,20 +94,26 @@ async function doGroupTabs() {
   }
 }
 
-async function handleClearGroups() {
+/** onlyOwn: ungroup just the groups Gruper created (this browser session); otherwise every group in the window. */
+async function handleClearGroups(onlyOwn: boolean) {
   if (working.value) return;
   actionError.value = "";
   try {
-    const tabGroups = await chrome.tabGroups.query({ windowId: windowId.value ?? chrome.windows.WINDOW_ID_CURRENT });
+    const allGroups = await chrome.tabGroups.query({ windowId: windowId.value ?? chrome.windows.WINDOW_ID_CURRENT });
+    const ownIds = onlyOwn ? new Set(await getOwnGroupIds()) : undefined;
+    const tabGroups = ownIds ? allGroups.filter((g) => ownIds.has(g.id)) : allGroups;
     for (const group of tabGroups) {
       const tabs = await chrome.tabs.query({ groupId: group.id });
       const ids = tabs.flatMap((tab) => tab.id == null ? [] : [tab.id]);
       if (ids.length > 0) await chrome.tabs.ungroup(ids as [number, ...number[]]);
     }
+    await forgetOwnGroups(tabGroups.map((g) => g.id));
     const message: GroupingMessage = { type: "gruper:dismiss-grouping-result", windowId: windowId.value };
     await chrome.runtime.sendMessage(message);
     await refreshTabCount();
-    readyText.value = "Groups cleared";
+    readyText.value = onlyOwn
+      ? (tabGroups.length ? "Gruper's groups cleared" : "No Gruper groups to clear")
+      : "All groups cleared";
   } catch (err) {
     actionError.value = toMessage(err);
   }
@@ -138,7 +154,7 @@ onUnmounted(() => chrome.storage.onChanged.removeListener(onStorageChange));
 </script>
 
 <template>
-  <div v-if="!showModelPicker" class="w-popup bg-bg text-text font-sans text-sm leading-normal antialiased">
+  <div v-if="!showModelPicker && !showDebug" class="w-popup bg-bg text-text font-sans text-sm leading-normal antialiased">
     <!-- Header -->
     <header class="flex items-center justify-between px-4 pt-3.5 pb-3 border-b border-divider">
       <div class="flex items-center gap-2.5">
@@ -203,13 +219,22 @@ onUnmounted(() => chrome.storage.onChanged.removeListener(onStorageChange));
 
     <!-- Footer -->
     <footer class="px-4 py-2 pb-3 border-t border-divider flex items-center justify-between">
-      <button :disabled="working" class="footer-link" @click="handleClearGroups">Clear groups</button>
-      <button :disabled="working" class="footer-link" @click="showModelPicker = true">Model</button>
+      <div class="flex items-center gap-3">
+        <button :disabled="working" class="footer-link" title="Ungroup only the groups Gruper created" @click="handleClearGroups(true)">Clear groups</button>
+        <button :disabled="working" class="footer-link" title="Ungroup every tab group in this window" @click="handleClearGroups(false)">Clear all groups</button>
+      </div>
+      <div class="flex items-center gap-3">
+        <button class="footer-link" @click="showDebug = true">Debug</button>
+        <button :disabled="working" class="footer-link" @click="showModelPicker = true">Model</button>
+      </div>
     </footer>
   </div>
 
   <!-- Model picker (replaces main UI) -->
   <ModelPicker v-if="showModelPicker" @apply="onApplyConfig" @close="showModelPicker = false" />
+
+  <!-- Debug log (replaces main UI) -->
+  <DebugLog v-if="showDebug" @close="showDebug = false" />
 </template>
 
 <style scoped>

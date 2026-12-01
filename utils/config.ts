@@ -27,6 +27,8 @@ export interface ProviderConfig {
   model: string;
   openrouterApiKey: string;
   openrouterModel: string;
+  /** User-saved OpenRouter model IDs, shown below the popular list. */
+  customModels: string[];
   /** URL substrings (case-insensitive). Tabs whose URL matches any entry are excluded from grouping. */
   blacklist: string[];
 }
@@ -59,13 +61,14 @@ export const POPULAR_OPENROUTER_MODELS = [
 
 export async function getProviderConfig(): Promise<ProviderConfig> {
   const stored = await chrome.storage.local.get([
-    "provider", "model", "openrouterApiKey", "openrouterModel", "blacklist",
+    "provider", "model", "openrouterApiKey", "openrouterModel", "customModels", "blacklist",
   ]);
   return {
     provider: (stored.provider as Provider) || "local",
     model: (stored.model as string) || DEFAULT_MODEL,
     openrouterApiKey: (stored.openrouterApiKey as string) || "",
     openrouterModel: (stored.openrouterModel as string) || DEFAULT_OPENROUTER_MODEL,
+    customModels: Array.isArray(stored.customModels) ? (stored.customModels as string[]) : [],
     blacklist: Array.isArray(stored.blacklist) ? (stored.blacklist as string[]) : [],
   };
 }
@@ -282,10 +285,32 @@ async function groupTabsIndividually(
   return { groupId, grouped };
 }
 
+// Chrome tab group IDs created by Gruper. Kept in session storage because Chrome
+// assigns new group IDs after a restart, so old IDs must not survive one.
+const OWN_GROUPS_KEY = "gruperGroupIds";
+
+export async function getOwnGroupIds(): Promise<number[]> {
+  const stored = await chrome.storage.session.get(OWN_GROUPS_KEY);
+  return Array.isArray(stored[OWN_GROUPS_KEY]) ? (stored[OWN_GROUPS_KEY] as number[]) : [];
+}
+
+async function rememberOwnGroups(ids: number[]): Promise<void> {
+  if (ids.length === 0) return;
+  const current = await getOwnGroupIds();
+  await chrome.storage.session.set({ [OWN_GROUPS_KEY]: [...new Set([...current, ...ids])] });
+}
+
+export async function forgetOwnGroups(ids: number[]): Promise<void> {
+  const remove = new Set(ids);
+  const current = await getOwnGroupIds();
+  await chrome.storage.session.set({ [OWN_GROUPS_KEY]: current.filter((id) => !remove.has(id)) });
+}
+
 export async function applyGroups(groups: TabGroup[], allTabs: chrome.tabs.Tab[]): Promise<TabGroup[]> {
   const tabsById = new Map(allTabs.filter((t) => t.id != null).map((t) => [t.id!, t]));
   const windowId = allTabs[0]?.windowId;
   const applied: TabGroup[] = [];
+  const createdGroupIds: number[] = [];
 
   for (const group of groups) {
     const ids = (group.tabIds || []).filter((id) => tabsById.has(id));
@@ -305,6 +330,7 @@ export async function applyGroups(groups: TabGroup[], allTabs: chrome.tabs.Tab[]
       ({ groupId, grouped } = await groupTabsIndividually(ids, windowId, tabsById));
     }
     if (groupId === undefined || grouped.length === 0) continue;
+    createdGroupIds.push(groupId);
 
     try {
       await chrome.tabGroups.update(groupId, {
@@ -317,6 +343,8 @@ export async function applyGroups(groups: TabGroup[], allTabs: chrome.tabs.Tab[]
     }
     applied.push({ ...group, tabIds: grouped });
   }
+
+  await rememberOwnGroups(createdGroupIds).catch((err) => console.warn("[Gruper] Could not remember created groups:", err));
 
   const groupedIds = new Set(applied.flatMap((g) => g.tabIds));
   console.log(
